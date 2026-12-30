@@ -11,23 +11,19 @@ import json
 #   >=70 VERIFIED, >=40 PARTIAL, else UNVERIFIED.
 # Any CONTRADICTED source caps the score at 39. Every attempt is kept.
 
-VERDICTS = ("SUPPORTED", "PARTIAL", "CONTRADICTED", "NOT_FOUND")
-BASE_POINTS = {"SUPPORTED": 40, "PARTIAL": 20, "CONTRADICTED": 0, "NOT_FOUND": 0}
-MAX_SOURCES = 5
-
 class SourceTrace(gl.Contract):
     owner: Address
     claim_count: u256
     claims: TreeMap[str, str]
     history: TreeMap[str, str]
-    attempts: TreeMap[str, u256]
+    attempts: TreeMap[str, str]
     by_author: TreeMap[str, str]
 
     def __init__(self):
         self.owner = gl.message.sender_address
         self.claim_count = u256(0)
 
-    def _check_url(self, url: str) -> str:
+    def _check_url(self, url):
         u = url.strip()
         if not (u.startswith("https://") or u.startswith("http://")):
             raise gl.vm.UserError("source must be an http(s) URL")
@@ -36,11 +32,10 @@ class SourceTrace(gl.Contract):
             raise gl.vm.UserError("malformed source URL")
         return u
 
-    def _load(self, claim_id: str) -> dict:
-        raw = self.claims.get(claim_id)
-        if raw is None:
+    def _load(self, claim_id):
+        if claim_id not in self.claims:
             raise gl.vm.UserError("unknown claim_id")
-        return json.loads(raw)
+        return json.loads(self.claims[claim_id])
 
     @gl.public.write
     def register_claim(self, claim_text: str, category: str, source_urls_csv: str) -> str:
@@ -50,11 +45,15 @@ class SourceTrace(gl.Contract):
         cat = category.strip().lower()
         if cat not in ("news", "science", "crypto", "sports", "other"):
             raise gl.vm.UserError("category must be news|science|crypto|sports|other")
-        urls = [self._check_url(u) for u in source_urls_csv.split(",") if u.strip()]
-        if len(urls) < 1 or len(urls) > MAX_SOURCES:
+        urls = []
+        for part in source_urls_csv.split(","):
+            if part.strip():
+                checked = self._check_url(part)
+                if checked in urls:
+                    raise gl.vm.UserError("duplicate source URLs are not allowed")
+                urls.append(checked)
+        if len(urls) < 1 or len(urls) > 5:
             raise gl.vm.UserError("provide 1-5 source URLs, comma separated")
-        if len(set(urls)) != len(urls):
-            raise gl.vm.UserError("duplicate source URLs are not allowed")
         self.claim_count = u256(int(self.claim_count) + 1)
         claim_id = "ST-" + str(int(self.claim_count))
         author = str(gl.message.sender_address)
@@ -62,9 +61,11 @@ class SourceTrace(gl.Contract):
                   "sources": urls, "author": author, "status": "PENDING",
                   "score": 0, "verdicts": []}
         self.claims[claim_id] = json.dumps(record)
-        self.attempts[claim_id] = u256(0)
-        prev = self.by_author.get(author)
-        self.by_author[author] = claim_id if prev is None else prev + "," + claim_id
+        self.attempts[claim_id] = "0"
+        if author in self.by_author:
+            self.by_author[author] = self.by_author[author] + "," + claim_id
+        else:
+            self.by_author[author] = claim_id
         return claim_id
 
     @gl.public.write
@@ -72,9 +73,10 @@ class SourceTrace(gl.Contract):
         record = self._load(claim_id)
         if record["status"] == "VERIFIED":
             raise gl.vm.UserError("claim already VERIFIED; history is final")
-        claim, sources = record["claim"], record["sources"]
+        claim = record["claim"]
+        sources = record["sources"]
 
-        def evaluate() -> str:
+        def evaluate():
             results = []
             for url in sources:
                 try:
@@ -99,7 +101,7 @@ class SourceTrace(gl.Contract):
                 except Exception:
                     data = {}
                 verdict = str(data.get("verdict", "NOT_FOUND")).upper()
-                if verdict not in VERDICTS:
+                if verdict not in ("SUPPORTED", "PARTIAL", "CONTRADICTED", "NOT_FOUND"):
                     verdict = "NOT_FOUND"
                 quote = str(data.get("quote", ""))[:200]
                 results.append({"url": url, "verdict": verdict,
@@ -113,9 +115,16 @@ class SourceTrace(gl.Contract):
             evaluate,
             "Equivalent if every source has the same verdict and the same quote_present/is_primary/date_present flags. Quote wording may differ.")
         verdicts = json.loads(judged)
-        per_source, contradicted = [], False
+        per_source = []
+        contradicted = False
+        total = 0
         for v in verdicts:
-            pts = BASE_POINTS[v["verdict"]]
+            if v["verdict"] == "SUPPORTED":
+                pts = 40
+            elif v["verdict"] == "PARTIAL":
+                pts = 20
+            else:
+                pts = 0
             if v["quote_present"]:
                 pts += 25
             if v["is_primary"]:
@@ -124,15 +133,23 @@ class SourceTrace(gl.Contract):
                 pts += 15
             if v["verdict"] == "CONTRADICTED":
                 contradicted = True
-            entry = dict(v)
-            entry["points"] = pts
-            per_source.append(entry)
-        score = sum(p["points"] for p in per_source) // max(len(per_source), 1)
-        if contradicted:
-            score = min(score, 39)
-        status = "VERIFIED" if score >= 70 else "PARTIAL" if score >= 40 else "UNVERIFIED"
-        n = int(self.attempts.get(claim_id, u256(0))) + 1
-        self.attempts[claim_id] = u256(n)
+            total += pts
+            per_source.append({"url": v["url"], "verdict": v["verdict"],
+                               "quote_present": v["quote_present"],
+                               "is_primary": v["is_primary"],
+                               "date_present": v["date_present"],
+                               "quote": v["quote"], "points": pts})
+        score = total // max(len(per_source), 1)
+        if contradicted and score > 39:
+            score = 39
+        if score >= 70:
+            status = "VERIFIED"
+        elif score >= 40:
+            status = "PARTIAL"
+        else:
+            status = "UNVERIFIED"
+        n = int(self.attempts[claim_id]) + 1
+        self.attempts[claim_id] = str(n)
         self.history[claim_id + "#" + str(n)] = json.dumps(
             {"attempt": n, "status": status, "score": score, "contradicted": contradicted,
              "per_source": per_source, "verifier": str(gl.message.sender_address)})
@@ -144,19 +161,28 @@ class SourceTrace(gl.Contract):
 
     @gl.public.view
     def get_claim(self, claim_id: str) -> str:
-        return self.claims.get(claim_id, "{}")
+        if claim_id in self.claims:
+            return self.claims[claim_id]
+        return "{}"
 
     @gl.public.view
     def get_attempt(self, claim_id: str, attempt: u256) -> str:
-        return self.history.get(claim_id + "#" + str(int(attempt)), "{}")
+        key = claim_id + "#" + str(int(attempt))
+        if key in self.history:
+            return self.history[key]
+        return "{}"
 
     @gl.public.view
     def get_attempt_count(self, claim_id: str) -> u256:
-        return self.attempts.get(claim_id, u256(0))
+        if claim_id in self.attempts:
+            return u256(int(self.attempts[claim_id]))
+        return u256(0)
 
     @gl.public.view
     def get_claims_by_author(self, author: str) -> str:
-        return self.by_author.get(author, "")
+        if author in self.by_author:
+            return self.by_author[author]
+        return ""
 
     @gl.public.view
     def get_total_claims(self) -> u256:
